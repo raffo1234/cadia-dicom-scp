@@ -43,7 +43,7 @@ kill_timeout = '5m'
     soft_limit = 80
 
 [[vm]]
-  cpu_kind = 'performance'
+  cpu_kind = 'shared'
   cpus = 2
   memory = '4gb'
   memory_mb = 4096
