@@ -3,24 +3,111 @@ import { Client, requests, responses, constants } from "dcmjs-dimse";
 import { registerPendingMove } from "./lib/pendingMoves";
 import { getRemoteStudy } from "./handlers/cget-scu";
 import { Zip, ZipPassThrough } from "fflate";
-import { downloadFromR2 } from "./lib/r2";
+import { downloadForZip, isPermanentR2Error, streamForZip, ZIP_R2_MAX_SOCKETS } from "./lib/r2";
 import { supabase } from "./lib/supabase";
 
 const { CFindRequest } = requests;
 const { CFindResponse, CMoveResponse } = responses;
 const { Status } = constants;
 
-const DOWNLOAD_CONCURRENCY = 50;
-const DOWNLOAD_TIMEOUT_MS = 10_000; // per-file timeout — 10s is plenty for any DICOM file on co-located R2
-const CIRCUIT_BREAKER_THRESHOLD = 10; // abort if 10 consecutive failures
+const DOWNLOAD_CONCURRENCY = 50; // workers per ZIP download
+const DOWNLOAD_IDLE_TIMEOUT_MS = 10_000; // per attempt: R2 sent no bytes for this long
+const DOWNLOAD_ATTEMPTS = 3;
+// Files above this are not held in memory: they go to the end of the ZIP,
+// one at a time, streamed from R2 (some studies have files up to ~2 GB).
+const MAX_IN_MEMORY_FILE_BYTES = 8 * 1024 * 1024;
+// fflate writes no ZIP64: past 4 GiB or 65535 entries the ZIP is silently
+// corrupt, so such a study fails visibly instead.
+const ZIP_MAX_BYTES = 4_000_000_000;
+const ZIP_MAX_ENTRIES = 65_535;
 
-const downloadWithTimeout = (folder: string, key: string): Promise<Buffer> => {
-  return Promise.race([
-    downloadFromR2(folder, key),
-    new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error(`R2 download timeout after ${DOWNLOAD_TIMEOUT_MS}ms`)), DOWNLOAD_TIMEOUT_MS),
-    ),
-  ]);
+// Global cap on R2 GETs across all ZIP downloads, equal to the ZIP client's
+// socket pool, so a request never waits for a free socket (which would look
+// like R2 being slow).
+// ponytail: plain FIFO semaphore; no per-download fairness beyond arrival order
+let freeSlots = ZIP_R2_MAX_SOCKETS;
+const slotQueue: (() => void)[] = [];
+const acquireSlot = async (): Promise<void> => {
+  if (freeSlots > 0) {
+    freeSlots--;
+    return;
+  }
+  await new Promise<void>((resolve) => slotQueue.push(resolve));
+};
+const releaseSlot = (): void => {
+  const next = slotQueue.shift();
+  if (next) {
+    next();
+  } else {
+    freeSlots++;
+  }
+};
+
+// Waits before attempt 2 and 3: a short R2/DNS blip (~10s) is ridden out
+// instead of aborting every download in progress.
+const RETRY_DELAYS_MS = [2_000, 8_000];
+const MAX_RESUMES_PER_FILE = 20; // R2 drops resumed (Range) for one large file
+const PARK_AFTER_MS = 5_000; // client not draining → release R2 + slot until it does
+
+// Memory bounds for phase 1 (files held in memory):
+// - per download, R2 bytes in flight ≈ PER_DOWNLOAD_INFLIGHT_BYTES: the number
+//   of parallel fetches adapts to the average file size seen so far;
+// - across downloads, no new fetch starts while ZIP data already produced but
+//   not yet sent (response buffers) exceeds ZIP_QUEUED_BYTES_LIMIT.
+const PER_DOWNLOAD_INFLIGHT_BYTES = 32 * 1024 * 1024;
+// Keep fetching while a client has less than this queued, so fast clients
+// never wait on R2 latency; at or above it, wait for that client to drain.
+const PER_DOWNLOAD_QUEUE_BYTES = 16 * 1024 * 1024;
+const ZIP_QUEUED_BYTES_LIMIT = 512 * 1024 * 1024;
+const zipResponses = new Set<http.ServerResponse>();
+let roomWaiters: (() => void)[] = [];
+const notifyRoom = (): void => {
+  const waiters = roomWaiters;
+  roomWaiters = [];
+  waiters.forEach((wake) => wake());
+};
+const queuedZipBytes = (): number => {
+  let total = 0;
+  for (const r of zipResponses) {
+    total += r.writableLength;
+  }
+  return total;
+};
+const waitForGlobalRoom = async (isDone: () => boolean): Promise<void> => {
+  while (!isDone() && queuedZipBytes() > ZIP_QUEUED_BYTES_LIMIT) {
+    await new Promise<void>((resolve) => roomWaiters.push(resolve));
+  }
+};
+
+// Used by server.ts when its shutdown deadline expires: reset the remaining
+// ZIP connections so browsers see a failed download, not a truncated "success".
+export const abortActiveDownloads = (): void => {
+  for (const r of zipResponses) {
+    if (r.socket) {
+      r.socket.resetAndDestroy();
+    } else {
+      r.destroy();
+    }
+  }
+};
+
+// Runs one R2 fetch attempt per call of `attemptFn`, holding a global slot.
+const withRetry = async <T>(cancel: AbortSignal, attemptFn: () => Promise<T>): Promise<T> => {
+  for (let attempt = 1; ; attempt++) {
+    await acquireSlot();
+    try {
+      cancel.throwIfAborted();
+      return await attemptFn();
+    } catch (err) {
+      if (attempt >= DOWNLOAD_ATTEMPTS || cancel.aborted || isPermanentR2Error(err)) {
+        throw err;
+      }
+    } finally {
+      releaseSlot();
+    }
+    const delay = RETRY_DELAYS_MS[attempt - 1] * (0.75 + Math.random() * 0.5); // jitter
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
 };
 
 const storageUrlToFolderAndKey = (storageUrl: string): { folder: string; key: string } => {
@@ -219,11 +306,41 @@ const handleRequest = async (
       return;
     }
 
+    let destroyed = false;
+    let counted = false;
+    const cancel = new AbortController(); // aborts in-flight R2 GETs when the client leaves
+    let drainPromise: Promise<void> | null = null;
+    let releaseDrain: (() => void) | null = null;
+
+    // Registered before any await so a client that leaves during the DB lookup
+    // is seen too. "close" fires on normal finish as well, so activeDownloads
+    // drops only once the whole ZIP has left — not when the workers finish.
+    // When the client is gone, stop the workers and release any drain wait:
+    // "drain" never fires on a closed socket, so without this the download
+    // hangs forever (blocks /healthz restart and deploys).
+    res.on("close", () => {
+      if (counted) {
+        activeDownloads--;
+      }
+      zipResponses.delete(res);
+      notifyRoom();
+      if (!res.writableFinished) {
+        destroyed = true;
+        cancel.abort();
+        releaseDrain?.();
+      }
+    });
+
     const { data: study } = await supabase
       .from("dicom_study")
       .select("study_instance_uid, patient_name, study_date, instances")
       .eq("id", studyId)
       .maybeSingle();
+
+    if (destroyed) {
+      // client left during the lookup
+      return;
+    }
 
     if (!study || !study.instances?.length) {
       send(res, 404, { error: "Study not found or has no instances" });
@@ -238,6 +355,7 @@ const handleRequest = async (
 
     console.log(`[HTTP] /download — ${instances.length} instances | study: ${studyInstanceUID}`);
     activeDownloads++;
+    counted = true;
 
     res.writeHead(200, {
       "Content-Type": "application/zip",
@@ -245,24 +363,39 @@ const handleRequest = async (
       "Access-Control-Allow-Origin": "*",
       "Cache-Control": "no-cache",
     });
+    zipResponses.add(res);
+    res.on("drain", notifyRoom);
 
-    let destroyed = false;
-    let drainPromise: Promise<void> | null = null;
+    // Abort with a TCP reset, not a clean close, so no proxy or client can
+    // mistake an aborted ZIP for a finished one.
+    const abortResponse = (): void => {
+      if (res.socket) {
+        res.socket.resetAndDestroy();
+      } else {
+        res.destroy();
+      }
+    };
 
     const zipStream = new Zip((err, chunk, final) => {
+      if (destroyed) {
+        return;
+      }
       if (err) {
         console.error("[HTTP] ZIP stream error:", err.message);
         destroyed = true;
-        res.destroy();
+        abortResponse();
         return;
       }
       const ok = res.write(chunk);
       if (!ok && !drainPromise) {
         drainPromise = new Promise<void>((resolve) => {
-          res.once("drain", () => {
+          releaseDrain = () => {
+            res.off("drain", releaseDrain!);
             drainPromise = null;
+            releaseDrain = null;
             resolve();
-          });
+          };
+          res.once("drain", releaseDrain);
         });
       }
       if (final) {
@@ -274,50 +407,201 @@ const handleRequest = async (
       }
     });
 
+    // Read through a function: drainPromise is assigned inside callbacks, so
+    // TypeScript would otherwise narrow it to null at the call site.
+    const waitForDrain = (): Promise<void> => drainPromise ?? Promise.resolve();
+
     let index = 0;
     let completed = 0;
     let failed = 0;
-    let consecutiveFails = 0;
+    let zipBytes = 0;
+    let zipEntries = 0;
+    const largeFiles: { inst: (typeof instances)[number]; size: number }[] = [];
 
+    // Never deliver an incomplete study: abort so the browser shows the
+    // download as failed instead of saving a ZIP with missing images.
+    const failDownload = (inst: (typeof instances)[number], err: unknown): void => {
+      if (destroyed) {
+        // client already gone, not an R2 failure
+        return;
+      }
+      const errCause = (err as { cause?: unknown })?.cause;
+      const cause = errCause instanceof Error ? ` (cause: ${errCause.message})` : "";
+      const msg = err instanceof Error ? `${err.name}: ${err.message}${cause}` : String(err);
+      const status = isPermanentR2Error(err) ? " (permanent R2 error, not retried)" : "";
+      failed++;
+      console.error(
+        `[HTTP] Download failed for ${inst.sop_instance_uid} (${inst.storage_url})${status}: ${msg} — aborting ZIP`,
+      );
+      destroyed = true;
+      abortResponse();
+    };
+
+    const entryName = (inst: (typeof instances)[number]) =>
+      `${studyInstanceUID}/${inst.sop_instance_uid}.dcm`;
+    // fflate writes 30 + 16 (data descriptor) + 46 bytes of headers plus the
+    // name twice (local + central directory) per entry.
+    const entryOverhead = (inst: (typeof instances)[number]) => 100 + 2 * entryName(inst).length;
+
+    const fitsInZip = (size: number, inst: (typeof instances)[number]): boolean => {
+      zipBytes += size + entryOverhead(inst);
+      zipEntries++;
+      if (zipBytes > ZIP_MAX_BYTES || zipEntries > ZIP_MAX_ENTRIES) {
+        console.error(
+          `[HTTP] /download study ${studyInstanceUID} exceeds ZIP limits (4 GB / 65535 files) — aborting ZIP`,
+        );
+        destroyed = true;
+        abortResponse();
+        return false;
+      }
+      return true;
+    };
+
+    // Phase 1 in-flight accounting (see PER_DOWNLOAD_INFLIGHT_BYTES).
+    let inFlight = 0;
+    let fetchedBytes = 0;
+    let fetchedFiles = 0;
+    let inFlightWaiters: (() => void)[] = [];
+    const maxInFlight = (): number => {
+      if (fetchedFiles === 0) {
+        return 8; // no size seen yet: start modestly
+      }
+      const avg = fetchedBytes / fetchedFiles;
+      return Math.max(
+        4,
+        Math.min(DOWNLOAD_CONCURRENCY, Math.floor(PER_DOWNLOAD_INFLIGHT_BYTES / avg)),
+      );
+    };
+    const wakeInFlightWaiters = (): void => {
+      const waiters = inFlightWaiters;
+      inFlightWaiters = [];
+      waiters.forEach((wake) => wake());
+    };
+    // Every wait below must end when the client leaves.
+    cancel.signal.addEventListener("abort", () => {
+      wakeInFlightWaiters();
+      notifyRoom();
+    });
+
+    // Phase 1: small files, in memory, in parallel. Large ones are deferred.
     const worker = async () => {
       while (index < instances.length && !destroyed) {
-        // Backpressure: wait for client to drain before downloading next file
-        if (drainPromise) await drainPromise;
-        if (destroyed) return;
-        if (index >= instances.length) return; // re-check after await — another worker may have advanced index
+        // Backpressure. All three conditions are re-checked after every wait:
+        // a worker that waited for its in-flight turn must not start a fetch
+        // if this client fell behind in the meantime.
+        for (;;) {
+          if (destroyed) {
+            return;
+          }
+          if (res.writableLength >= PER_DOWNLOAD_QUEUE_BYTES && drainPromise) {
+            await waitForDrain(); // this client is behind
+          } else if (queuedZipBytes() > ZIP_QUEUED_BYTES_LIMIT) {
+            await waitForGlobalRoom(() => destroyed); // all clients together are behind
+          } else if (inFlight >= maxInFlight()) {
+            await new Promise<void>((resolve) => inFlightWaiters.push(resolve));
+          } else {
+            break;
+          }
+        }
+        if (index >= instances.length) {
+          return; // re-check after await — another worker may have advanced index
+        }
 
         const i = index++;
         const inst = instances[i];
+        inFlight++;
         try {
           const { folder, key } = storageUrlToFolderAndKey(inst.storage_url);
-          const buffer = await downloadWithTimeout(folder, key);
-          const file = new ZipPassThrough(`${studyInstanceUID}/${inst.sop_instance_uid}.dcm`);
-          zipStream.add(file);
-          file.push(new Uint8Array(buffer), true);
-          completed++;
-          consecutiveFails = 0; // reset on success
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          console.error(`[HTTP] Download failed for ${inst.sop_instance_uid}: ${msg}`);
-          failed++;
-          consecutiveFails++;
-
-          // Circuit breaker: only abort if the machine appears broken from the start.
-          // If we've already downloaded files successfully, the machine is healthy —
-          // skip bad files and deliver the ZIP with what we have.
-          if (consecutiveFails >= CIRCUIT_BREAKER_THRESHOLD && completed === 0) {
-            console.error(`[HTTP] Circuit breaker triggered — machine appears broken, aborting`);
-            destroyed = true;
-            res.destroy();
+          const result = await withRetry(cancel.signal, () =>
+            downloadForZip(
+              folder,
+              key,
+              cancel.signal,
+              DOWNLOAD_IDLE_TIMEOUT_MS,
+              MAX_IN_MEMORY_FILE_BYTES,
+            ),
+          );
+          if (destroyed) {
             return;
           }
+          if ("largeSize" in result) {
+            largeFiles.push({ inst, size: result.largeSize });
+            continue;
+          }
+          fetchedBytes += result.data.length;
+          fetchedFiles++;
+          if (!fitsInZip(result.data.length, inst)) {
+            return;
+          }
+          const file = new ZipPassThrough(entryName(inst));
+          zipStream.add(file);
+          file.push(result.data, true);
+          completed++;
+        } catch (err: unknown) {
+          failDownload(inst, err);
+          return;
+        } finally {
+          inFlight--;
+          wakeInFlightWaiters();
         }
       }
     };
 
     await Promise.all(Array.from({ length: DOWNLOAD_CONCURRENCY }, worker));
-    activeDownloads--;
-    console.log(`[HTTP] /download done — completed: ${completed}, failed: ${failed}`);
+
+    // Phase 2: large files, one at a time, streamed R2 → ZIP → client with
+    // backpressure. Nothing is buffered whole in memory or written to disk
+    // (Fly's rootfs is ~8 GB and 16 MiB/s on shared CPUs). R2 drops are
+    // resumed from the last byte, so already-sent bytes are never repeated.
+    // All sizes are known now: refuse a study over the ZIP limits before
+    // streaming gigabytes the user would only see fail at the end.
+    const projectedBytes =
+      zipBytes + largeFiles.reduce((sum, f) => sum + f.size + entryOverhead(f.inst), 0);
+    if (
+      !destroyed &&
+      (projectedBytes > ZIP_MAX_BYTES || zipEntries + largeFiles.length > ZIP_MAX_ENTRIES)
+    ) {
+      console.error(
+        `[HTTP] /download study ${studyInstanceUID} is ${projectedBytes} bytes / ${zipEntries + largeFiles.length} files — over ZIP limits (4 GB / 65535), aborting ZIP`,
+      );
+      destroyed = true;
+      abortResponse();
+    }
+
+    for (const { inst, size } of largeFiles) {
+      if (destroyed || !fitsInZip(size, inst)) {
+        break;
+      }
+      try {
+        const { folder, key } = storageUrlToFolderAndKey(inst.storage_url);
+        const file = new ZipPassThrough(entryName(inst));
+        zipStream.add(file);
+        const streamed = await streamForZip(folder, key, {
+          signal: cancel.signal,
+          idleTimeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS,
+          retryDelaysMs: RETRY_DELAYS_MS,
+          maxResumes: MAX_RESUMES_PER_FILE,
+          parkAfterMs: PARK_AFTER_MS,
+          acquireSlot,
+          releaseSlot,
+          onChunk: (chunk) => file.push(chunk),
+          consumerReady: waitForDrain,
+        });
+        if (destroyed) {
+          break;
+        }
+        zipBytes += streamed - size; // object may have changed since it was sized
+        file.push(new Uint8Array(0), true);
+        completed++;
+      } catch (err: unknown) {
+        failDownload(inst, err);
+        break;
+      }
+    }
+
+    console.log(
+      `[HTTP] /download ${destroyed ? "aborted" : "done"} — completed: ${completed} (${largeFiles.length} large), failed: ${failed}`,
+    );
     if (!destroyed) zipStream.end();
     return;
   }
@@ -371,8 +655,13 @@ const handleRequest = async (
       healthzFailures++;
       send(res, 503, { status: "unhealthy", error: msg });
       if (healthzFailures >= 3) {
-        if (activeDownloads === 0) {
-          console.error(`[HTTP] /healthz failed ${healthzFailures} times — no active downloads, restarting process`);
+        // Restart once idle, but don't let a stuck download (e.g. a frozen
+        // browser tab that never closes) block recovery forever: Fly checks
+        // every 30s, so 23 failures ≈ 10 extra minutes of waiting.
+        if (activeDownloads === 0 || healthzFailures >= 23) {
+          console.error(
+            `[HTTP] /healthz failed ${healthzFailures} times — ${activeDownloads} active download(s), restarting process`,
+          );
           setTimeout(() => process.exit(1), 500);
         } else {
           console.warn(`[HTTP] /healthz failed ${healthzFailures} times — waiting for ${activeDownloads} active download(s) to finish before restarting`);

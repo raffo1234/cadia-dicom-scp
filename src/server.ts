@@ -11,7 +11,7 @@ import { handleCFind } from "./handlers/cfind";
 import { handleCMove } from "./handlers/cmove";
 import { handleCGetScp } from "./handlers/cget-scp";
 import { completeStudiesForAssociation, startCompletionWatchdog } from "./lib/studyCompletion";
-import { startHttpServer, getActiveDownloadsCount } from "./http";
+import { startHttpServer, getActiveDownloadsCount, abortActiveDownloads } from "./http";
 
 // ponytail: dcmjs logs one console.warn per unrecognized private tag during
 // denaturalizeDataset (cstore.ts). Modalities like GE MRI carry dozens of private
@@ -447,6 +447,9 @@ const start = async (): Promise<void> => {
       console.warn(
         `[SCP] Shutdown timed out with ${activeSockets.size} connection(s) and ${getActiveDownloadsCount()} download(s) still open — exiting anyway`,
       );
+      // Reset unfinished ZIPs so browsers report a failed download instead of
+      // saving a truncated file when the process exits.
+      abortActiveDownloads();
     } else {
       console.log("[SCP] All connections finished — shutting down cleanly");
     }
