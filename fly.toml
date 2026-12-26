@@ -15,7 +15,10 @@ kill_timeout = '5m'
 [http_service]
   internal_port = 3001
   force_https = true
-  auto_stop_machines = 'off'
+  # One machine always runs; the standby starts on load spikes or if the
+  # running one fails, and stops again when idle (with 'off' it stayed on for
+  # a whole month after one spike: 2026-12-05).
+  auto_stop_machines = 'stop'
   auto_start_machines = true
   min_machines_running = 1
   processes = ['app']
@@ -30,6 +33,9 @@ kill_timeout = '5m'
 [[services]]
   protocol = 'tcp'
   internal_port = 11112
+  auto_stop_machines = 'stop'
+  auto_start_machines = true
+  min_machines_running = 1
 
   [[services.ports]]
     port = 104
