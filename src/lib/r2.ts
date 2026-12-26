@@ -1,4 +1,14 @@
-import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import {
+  S3Client,
+  PutObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  CreateMultipartUploadCommand,
+  UploadPartCommand,
+  CompleteMultipartUploadCommand,
+  AbortMultipartUploadCommand,
+  type CompletedPart,
+} from "@aws-sdk/client-s3";
 import { Readable } from "stream";
 
 const endpoint = process.env.CLOUDFLARE_R2_ENDPOINT;
@@ -83,8 +93,6 @@ export const downloadFromR2 = async (folder: string, key: string): Promise<Buffe
   return Buffer.concat(chunks);
 };
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 // Opens an R2 object for ZIP export. Aborts when `signal` fires (client left)
 // or when R2 sends no bytes for `idleTimeoutMs` — an idle timeout, not a total
 // one, so a big file that is slow but moving is never cut. Callers must call
@@ -158,9 +166,8 @@ export const isPermanentR2Error = (err: unknown): boolean => {
 };
 
 /**
- * Small file for ZIP export, read into memory. When the object is bigger than
- * `maxBytes` the body is not read and only its size is returned (use
- * streamForZip for it).
+ * File for ZIP export, read into memory. When the object is bigger than
+ * `maxBytes` the body is not read and only its size is returned.
  */
 export const downloadForZip = async (
   folder: string,
@@ -195,166 +202,92 @@ export const downloadForZip = async (
   }
 };
 
-export interface StreamForZipOptions {
-  signal: AbortSignal; // client left
-  idleTimeoutMs: number; // R2 sent nothing for this long → retry
-  retryDelaysMs: number[]; // waits between consecutive no-progress failures
-  maxResumes: number; // cap on R2 drops resumed for one file
-  parkAfterMs: number; // client not draining for this long → release R2 + slot
-  acquireSlot: () => Promise<void>;
-  releaseSlot: () => void;
-  onChunk: (chunk: Buffer) => void; // push into the ZIP entry
-  consumerReady: () => Promise<void>; // resolves once the client has drained
-}
+// Prepared ZIPs (GET /download/prepare). SDK retries stay on: a failed part is
+// re-sent whole from memory. No checksum headers, as with r2Zip. Timeouts so
+// a stalled request fails instead of hanging the build (and everyone waiting
+// on it) forever.
+const r2Upload = new S3Client({
+  ...r2Config,
+  requestChecksumCalculation: "WHEN_REQUIRED",
+  responseChecksumValidation: "WHEN_REQUIRED",
+  requestHandler: { connectionTimeout: 10_000, requestTimeout: 60_000 },
+});
+// R2 requires every part but the last to have the same size.
+const ZIP_PART_BYTES = 16 * 1024 * 1024;
+
+/** Age of an R2 object in ms, or undefined when it does not exist. */
+export const r2ObjectAgeMs = async (key: string): Promise<number | undefined> => {
+  try {
+    const head = await r2Upload.send(new HeadObjectCommand({ Bucket: R2_BUCKET, Key: key }));
+    return head.LastModified ? Date.now() - head.LastModified.getTime() : 0;
+  } catch (err) {
+    if ((err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 404) {
+      return undefined;
+    }
+    throw err;
+  }
+};
 
 /**
- * Large file for ZIP export, streamed chunk by chunk — never held whole in
- * memory or written to disk. Holds an R2 connection and a global slot only
- * while data is flowing: if the client stops draining for `parkAfterMs`, both
- * are released and the transfer resumes when the client catches up. R2 drops
- * are resumed from the last byte received (Range + If-Match on the ETag, so a
- * changed object fails instead of mixing versions). Returns bytes delivered.
+ * Streams `body` into R2 as one object, in equal parts. The object only appears
+ * once every part is in, so a body that fails or is cut never leaves a partial
+ * file: the upload is aborted instead. While a part uploads, `body` is not
+ * read, which holds back whoever produces it. Returns bytes stored.
  */
-export const streamForZip = async (
-  folder: string,
+export const uploadStreamToR2 = async (
   key: string,
-  opts: StreamForZipOptions,
+  body: AsyncIterable<Buffer>,
+  contentType: string,
+  contentDisposition: string,
 ): Promise<number> => {
-  let received = 0;
-  let total: number | undefined;
-  let etag: string | undefined;
-  let failuresWithoutProgress = 0;
-  let resumes = 0;
-  let consumerFailed = false; // errors from onChunk are not R2's fault: never retried
-
-  for (;;) {
-    let parked = false;
-    let retryAfterMs = 0;
-    const idle = new AbortController();
-    const stop = new AbortController();
-    let timer: NodeJS.Timeout | undefined;
-    const arm = () => {
-      timer = setTimeout(
-        () => idle.abort(new Error(`R2 sent no data for ${opts.idleTimeoutMs}ms`)),
-        opts.idleTimeoutMs,
-      );
-    };
-    const disarm = () => clearTimeout(timer);
-    const abortSignal = AbortSignal.any([opts.signal, idle.signal, stop.signal]);
-
-    await opts.acquireSlot();
-    try {
-      opts.signal.throwIfAborted();
-      arm();
-      const result = await r2Zip.send(
-        new GetObjectCommand({
-          Bucket: process.env.CLOUDFLARE_R2_BUCKET ?? "dicoms",
-          Key: `${folder}/${key}`,
-          Range: received > 0 ? `bytes=${received}-` : undefined,
-          IfMatch: etag,
-        }),
-        { abortSignal },
-      );
-      disarm();
-      if (!result.Body) {
-        throw new Error(`Empty body from R2 for key: ${key}`);
+  const { UploadId } = await r2Upload.send(
+    new CreateMultipartUploadCommand({
+      Bucket: R2_BUCKET,
+      Key: key,
+      ContentType: contentType,
+      ContentDisposition: contentDisposition,
+    }),
+  );
+  const parts: CompletedPart[] = [];
+  let total = 0;
+  // ponytail: one part in flight; upload parts in parallel if prepare time matters
+  const put = async (data: Buffer): Promise<void> => {
+    const PartNumber = parts.length + 1;
+    const { ETag } = await r2Upload.send(
+      new UploadPartCommand({ Bucket: R2_BUCKET, Key: key, UploadId, PartNumber, Body: data }),
+    );
+    parts.push({ ETag, PartNumber });
+    total += data.length;
+  };
+  try {
+    let pending: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of body) {
+      pending.push(chunk);
+      size += chunk.length;
+      while (size >= ZIP_PART_BYTES) {
+        const all = Buffer.concat(pending, size);
+        await put(all.subarray(0, ZIP_PART_BYTES));
+        pending = [all.subarray(ZIP_PART_BYTES)];
+        size -= ZIP_PART_BYTES;
       }
-      if (received > 0 && !result.ContentRange?.startsWith(`bytes ${received}-`)) {
-        stop.abort();
-        throw new Error(`R2 did not honour Range bytes=${received}- (got ${result.ContentRange})`);
-      }
-      etag ??= result.ETag;
-      total ??= result.ContentLength;
-      if (total === undefined) {
-        stop.abort();
-        throw new Error(`R2 sent no Content-Length for key: ${key}`);
-      }
-
-      const stream = result.Body as Readable;
-      const onAbort = () =>
-        stream.destroy(
-          abortSignal.reason instanceof Error
-            ? abortSignal.reason
-            : new Error("R2 download aborted"),
-        );
-      abortSignal.addEventListener("abort", onAbort, { once: true });
-      if (abortSignal.aborted) {
-        onAbort();
-      }
-      try {
-        const it = (stream as AsyncIterable<Buffer>)[Symbol.asyncIterator]();
-        for (;;) {
-          arm(); // only while waiting on R2, not while the client drains
-          const next = await it.next();
-          disarm();
-          if (next.done) {
-            break;
-          }
-          received += next.value.length;
-          failuresWithoutProgress = 0;
-          try {
-            opts.onChunk(next.value);
-          } catch (err) {
-            consumerFailed = true;
-            throw err;
-          }
-          // Wait for the client, but don't hold R2 and a slot for a paused one.
-          let readyTimer: NodeJS.Timeout | undefined;
-          const drainedInTime = await Promise.race([
-            opts.consumerReady().then(() => true),
-            new Promise<boolean>((resolve) => {
-              readyTimer = setTimeout(() => resolve(false), opts.parkAfterMs);
-            }),
-          ]);
-          clearTimeout(readyTimer);
-          if (!drainedInTime) {
-            parked = true;
-            break;
-          }
-          opts.signal.throwIfAborted();
-        }
-      } finally {
-        abortSignal.removeEventListener("abort", onAbort);
-        if (parked || received !== total) {
-          stop.abort(); // drop the connection instead of leaving it half-read
-        }
-        stream.destroy();
-      }
-
-      if (!parked) {
-        if (received !== total) {
-          throw new Error(`R2 body ended at ${received} of ${total} bytes`);
-        }
-        return received;
-      }
-    } catch (err) {
-      disarm();
-      if (opts.signal.aborted || consumerFailed) {
-        throw err;
-      }
-      if (total !== undefined && received === total) {
-        return received; // every byte already delivered; a late error changes nothing
-      }
-      failuresWithoutProgress++;
-      resumes++;
-      if (
-        isPermanentR2Error(err) ||
-        failuresWithoutProgress > opts.retryDelaysMs.length ||
-        resumes > opts.maxResumes
-      ) {
-        throw err;
-      }
-      retryAfterMs = opts.retryDelaysMs[failuresWithoutProgress - 1] * (0.75 + Math.random() * 0.5);
-    } finally {
-      opts.releaseSlot();
     }
-
-    // Outside the slot: wait for the client (parked) or back off (R2 error).
-    if (parked) {
-      await opts.consumerReady();
-      opts.signal.throwIfAborted();
-    } else if (retryAfterMs > 0) {
-      await sleep(retryAfterMs);
+    if (size > 0 || parts.length === 0) {
+      await put(Buffer.concat(pending, size));
     }
+    await r2Upload.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: R2_BUCKET,
+        Key: key,
+        UploadId,
+        MultipartUpload: { Parts: parts },
+      }),
+    );
+    return total;
+  } catch (err) {
+    await r2Upload
+      .send(new AbortMultipartUploadCommand({ Bucket: R2_BUCKET, Key: key, UploadId }))
+      .catch(() => {});
+    throw err;
   }
 };

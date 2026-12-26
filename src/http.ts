@@ -3,7 +3,14 @@ import { Client, requests, responses, constants } from "dcmjs-dimse";
 import { registerPendingMove } from "./lib/pendingMoves";
 import { getRemoteStudy } from "./handlers/cget-scu";
 import { Zip, ZipPassThrough } from "fflate";
-import { downloadForZip, isPermanentR2Error, streamForZip, ZIP_R2_MAX_SOCKETS } from "./lib/r2";
+import { createHmac, randomUUID } from "crypto";
+import {
+  downloadForZip,
+  r2ObjectAgeMs,
+  isPermanentR2Error,
+  uploadStreamToR2,
+  ZIP_R2_MAX_SOCKETS,
+} from "./lib/r2";
 import { supabase } from "./lib/supabase";
 
 const { CFindRequest } = requests;
@@ -13,9 +20,10 @@ const { Status } = constants;
 const DOWNLOAD_CONCURRENCY = 50; // workers per ZIP download
 const DOWNLOAD_IDLE_TIMEOUT_MS = 10_000; // per attempt: R2 sent no bytes for this long
 const DOWNLOAD_ATTEMPTS = 3;
-// Files above this are not held in memory: they go to the end of the ZIP,
-// one at a time, streamed from R2 (some studies have files up to ~2 GB).
-const MAX_IN_MEMORY_FILE_BYTES = 8 * 1024 * 1024;
+// Every file is held in memory while it is zipped. The largest file /download
+// can serve was 24.7 MB (recount 2026-11-04); a bigger one fails the ZIP
+// visibly instead of being held.
+const MAX_IN_MEMORY_FILE_BYTES = 32 * 1024 * 1024;
 // fflate writes no ZIP64: past 4 GiB or 65535 entries the ZIP is silently
 // corrupt, so such a study fails visibly instead.
 const ZIP_MAX_BYTES = 4_000_000_000;
@@ -46,10 +54,8 @@ const releaseSlot = (): void => {
 // Waits before attempt 2 and 3: a short R2/DNS blip (~10s) is ridden out
 // instead of aborting every download in progress.
 const RETRY_DELAYS_MS = [2_000, 8_000];
-const MAX_RESUMES_PER_FILE = 20; // R2 drops resumed (Range) for one large file
-const PARK_AFTER_MS = 5_000; // client not draining → release R2 + slot until it does
 
-// Memory bounds for phase 1 (files held in memory):
+// Memory bounds (files are held in memory):
 // - per download, R2 bytes in flight ≈ PER_DOWNLOAD_INFLIGHT_BYTES: the number
 //   of parallel fetches adapts to the average file size seen so far;
 // - across downloads, no new fetch starts while ZIP data already produced but
@@ -259,6 +265,12 @@ const parseBody = (req: http.IncomingMessage): Promise<Record<string, unknown>> 
   });
 };
 
+const zipFileName = (study: { patient_name?: string | null; study_date?: string | null }) => {
+  const safePatientName = (study.patient_name ?? "study").replace(/[^a-zA-Z0-9_ -]/g, "_");
+  const safeDate = (study.study_date ?? "").replace(/\D/g, "");
+  return `${safePatientName}_${safeDate}.zip`;
+};
+
 const send = (res: http.ServerResponse, status: number, data: unknown): void => {
   res.writeHead(status, {
     "Content-Type": "application/json",
@@ -279,6 +291,86 @@ let activeDownloads = 0;
 // ZIP downloads too, not just DICOM associations.
 export const getActiveDownloadsCount = (): number => activeDownloads;
 
+// ─── Prepared ZIPs in R2 ───────────────────────────────────────────────────────
+// Browsers download big studies from R2 (storage.cadia.cc) instead of from this
+// server: per TCP connection, Fly gru → Peru measured ~0.6 MB/s and
+// storage.cadia.cc ~11 MB/s (2026-12-26, same 100 MB file).
+
+const STORAGE_DOMAIN = process.env.STORAGE_DOMAIN?.replace(/\/$/, "") ?? "";
+// ponytail: reuses a server-only secret; if it rotates, links change and ZIPs are rebuilt once
+const ZIP_LINK_SECRET = process.env.CLOUDFLARE_R2_SECRET_ACCESS_KEY ?? "";
+
+type BuildProgress = { bytes: number; images: number };
+
+// One build per ZIP at a time on this machine; later requests follow it.
+const zipBuilds = new Map<string, { progress: BuildProgress; done: Promise<void> }>();
+// The internal /download a build reads from counts zipped images here, under a
+// random token passed in its URL (lookup only: other callers can't add one).
+const buildProgressByToken = new Map<string, BuildProgress>();
+
+// R2 deletes downloads/ 2 days after creation (studies are reported, and
+// downloaded, within 1-2 days): an older ZIP is rebuilt rather than handing out
+// a link that could vanish mid-download.
+const ZIP_REUSE_MAX_AGE_MS = 36 * 60 * 60 * 1000;
+// No byte from /download for this long (stuck, or a part upload stuck while
+// this socket is paused) → the build fails instead of waiting forever.
+const ZIP_BUILD_STALL_MS = 120_000;
+
+// The ZIP comes from this server's own /download, so all its retries, limits
+// and abort-on-failure apply; a cut stream aborts the upload.
+const buildZipInR2 = async (
+  studyId: string,
+  key: string,
+  fileName: string,
+  progress: BuildProgress,
+): Promise<void> => {
+  const age = await r2ObjectAgeMs(key);
+  if (age !== undefined && age < ZIP_REUSE_MAX_AGE_MS) {
+    return;
+  }
+  const token = randomUUID();
+  buildProgressByToken.set(token, progress);
+  try {
+    await zipIntoR2(studyId, key, fileName, progress, token);
+  } finally {
+    buildProgressByToken.delete(token);
+  }
+};
+
+const zipIntoR2 = async (
+  studyId: string,
+  key: string,
+  fileName: string,
+  progress: BuildProgress,
+  token: string,
+): Promise<void> => {
+  const zip = await new Promise<http.IncomingMessage>((resolve, reject) => {
+    const req = http
+      .get(
+        `http://127.0.0.1:${HTTP_PORT}/download?studyId=${encodeURIComponent(studyId)}&progress=${token}`,
+        resolve,
+      )
+      .on("error", reject);
+    req.setTimeout(ZIP_BUILD_STALL_MS, () =>
+      req.destroy(new Error(`/download sent nothing for ${ZIP_BUILD_STALL_MS}ms`)),
+    );
+  });
+  if (zip.statusCode !== 200) {
+    zip.resume();
+    throw new Error(`/download answered ${zip.statusCode}`);
+  }
+  const counted = async function* (): AsyncGenerator<Buffer> {
+    for await (const chunk of zip) {
+      progress.bytes += chunk.length;
+      yield chunk as Buffer;
+    }
+    if (!zip.complete) {
+      throw new Error("/download stream ended early");
+    }
+  };
+  await uploadStreamToR2(key, counted(), "application/zip", `attachment; filename="${fileName}"`);
+};
+
 // ─── Request Handler ──────────────────────────────────────────────────────────
 
 const handleRequest = async (
@@ -296,10 +388,83 @@ const handleRequest = async (
 
   const url = req.url ?? "";
 
+  // ── GET /download/prepare ────────────────────────────────────────────────────
+  // Answers NDJSON: {"mb","images","total"} every second while the ZIP is built
+  // into R2, then {"url":"..."} or {"error":"..."}. A client that leaves does not stop the
+  // build, so its next try finds the ZIP ready.
+  if (req.method === "GET" && url.startsWith("/download/prepare")) {
+    const studyId = new URL(url, "http://localhost").searchParams.get("studyId");
+    if (!studyId) {
+      send(res, 400, { error: "studyId is required" });
+      return;
+    }
+
+    const { data: study } = await supabase
+      .from("dicom_study")
+      .select("patient_name, study_date, instances")
+      .eq("id", studyId)
+      .maybeSingle();
+    if (!study || !study.instances?.length) {
+      send(res, 404, { error: "Este estudio no tiene imágenes disponibles para descargar" });
+      return;
+    }
+
+    // Same study and image count → same ZIP, reused until R2 deletes it (lifecycle
+    // rule on downloads/). HMAC, so the link can't be derived from the studyId.
+    const hash = createHmac("sha256", ZIP_LINK_SECRET)
+      .update(`${studyId}:${study.instances.length}`)
+      .digest("hex")
+      .slice(0, 32);
+    const key = `downloads/${hash}.zip`;
+
+    let build = zipBuilds.get(key);
+    if (!build) {
+      const progress = { bytes: 0, images: 0 };
+      const done = buildZipInR2(studyId, key, zipFileName(study), progress);
+      build = { progress, done };
+      zipBuilds.set(key, build);
+      done.then(
+        () => zipBuilds.delete(key),
+        (err: unknown) => {
+          zipBuilds.delete(key);
+          console.error(`[HTTP] /download/prepare ${studyId} failed:`, err instanceof Error ? err.message : err);
+        },
+      );
+    }
+
+    res.writeHead(200, {
+      "Content-Type": "application/x-ndjson",
+      "Access-Control-Allow-Origin": "*",
+      "Cache-Control": "no-cache",
+    });
+    const line = (data: unknown): void => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(`${JSON.stringify(data)}\n`);
+      }
+    };
+    const current = build;
+    const total = study.instances.length;
+    const ticker = setInterval(() => {
+      const { bytes, images } = current.progress;
+      line({ mb: Math.round(bytes / 1e6), images, total });
+    }, 1000);
+    try {
+      await current.done;
+      line({ url: `${STORAGE_DOMAIN}/${key}` });
+    } catch {
+      line({ error: "No se pudo preparar la descarga" });
+    } finally {
+      clearInterval(ticker);
+      res.end();
+    }
+    return;
+  }
+
   // ── GET /download ────────────────────────────────────────────────────────────
   if (req.method === "GET" && url.startsWith("/download") && !url.startsWith("/download/validate")) {
     const urlObj = new URL(url, "http://localhost");
     const studyId = urlObj.searchParams.get("studyId");
+    const buildProgress = buildProgressByToken.get(urlObj.searchParams.get("progress") ?? "");
 
     if (!studyId) {
       send(res, 400, { error: "studyId is required" });
@@ -349,9 +514,7 @@ const handleRequest = async (
 
     const studyInstanceUID = study.study_instance_uid ?? studyId;
     const instances = study.instances as { sop_instance_uid: string; storage_url: string }[];
-    const safePatientName = (study.patient_name ?? "study").replace(/[^a-zA-Z0-9_ -]/g, "_");
-    const safeDate = (study.study_date ?? "").replace(/\D/g, "");
-    const fileName = `${safePatientName}_${safeDate}.zip`;
+    const fileName = zipFileName(study);
 
     console.log(`[HTTP] /download — ${instances.length} instances | study: ${studyInstanceUID}`);
     activeDownloads++;
@@ -416,7 +579,6 @@ const handleRequest = async (
     let failed = 0;
     let zipBytes = 0;
     let zipEntries = 0;
-    const largeFiles: { inst: (typeof instances)[number]; size: number }[] = [];
 
     // Never deliver an incomplete study: abort so the browser shows the
     // download as failed instead of saving a ZIP with missing images.
@@ -457,7 +619,7 @@ const handleRequest = async (
       return true;
     };
 
-    // Phase 1 in-flight accounting (see PER_DOWNLOAD_INFLIGHT_BYTES).
+    // In-flight accounting (see PER_DOWNLOAD_INFLIGHT_BYTES).
     let inFlight = 0;
     let fetchedBytes = 0;
     let fetchedFiles = 0;
@@ -483,7 +645,7 @@ const handleRequest = async (
       notifyRoom();
     });
 
-    // Phase 1: small files, in memory, in parallel. Large ones are deferred.
+    // Files in memory, in parallel.
     const worker = async () => {
       while (index < instances.length && !destroyed) {
         // Backpressure. All three conditions are re-checked after every wait:
@@ -525,8 +687,11 @@ const handleRequest = async (
             return;
           }
           if ("largeSize" in result) {
-            largeFiles.push({ inst, size: result.largeSize });
-            continue;
+            failDownload(
+              inst,
+              new Error(`file is ${result.largeSize} bytes, over ${MAX_IN_MEMORY_FILE_BYTES}`),
+            );
+            return;
           }
           fetchedBytes += result.data.length;
           fetchedFiles++;
@@ -537,6 +702,9 @@ const handleRequest = async (
           zipStream.add(file);
           file.push(result.data, true);
           completed++;
+          if (buildProgress) {
+            buildProgress.images = completed;
+          }
         } catch (err: unknown) {
           failDownload(inst, err);
           return;
@@ -549,58 +717,8 @@ const handleRequest = async (
 
     await Promise.all(Array.from({ length: DOWNLOAD_CONCURRENCY }, worker));
 
-    // Phase 2: large files, one at a time, streamed R2 → ZIP → client with
-    // backpressure. Nothing is buffered whole in memory or written to disk
-    // (Fly's rootfs is ~8 GB and 16 MiB/s on shared CPUs). R2 drops are
-    // resumed from the last byte, so already-sent bytes are never repeated.
-    // All sizes are known now: refuse a study over the ZIP limits before
-    // streaming gigabytes the user would only see fail at the end.
-    const projectedBytes =
-      zipBytes + largeFiles.reduce((sum, f) => sum + f.size + entryOverhead(f.inst), 0);
-    if (
-      !destroyed &&
-      (projectedBytes > ZIP_MAX_BYTES || zipEntries + largeFiles.length > ZIP_MAX_ENTRIES)
-    ) {
-      console.error(
-        `[HTTP] /download study ${studyInstanceUID} is ${projectedBytes} bytes / ${zipEntries + largeFiles.length} files — over ZIP limits (4 GB / 65535), aborting ZIP`,
-      );
-      destroyed = true;
-      abortResponse();
-    }
-
-    for (const { inst, size } of largeFiles) {
-      if (destroyed || !fitsInZip(size, inst)) {
-        break;
-      }
-      try {
-        const { folder, key } = storageUrlToFolderAndKey(inst.storage_url);
-        const file = new ZipPassThrough(entryName(inst));
-        zipStream.add(file);
-        const streamed = await streamForZip(folder, key, {
-          signal: cancel.signal,
-          idleTimeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS,
-          retryDelaysMs: RETRY_DELAYS_MS,
-          maxResumes: MAX_RESUMES_PER_FILE,
-          parkAfterMs: PARK_AFTER_MS,
-          acquireSlot,
-          releaseSlot,
-          onChunk: (chunk) => file.push(chunk),
-          consumerReady: waitForDrain,
-        });
-        if (destroyed) {
-          break;
-        }
-        zipBytes += streamed - size; // object may have changed since it was sized
-        file.push(new Uint8Array(0), true);
-        completed++;
-      } catch (err: unknown) {
-        failDownload(inst, err);
-        break;
-      }
-    }
-
     console.log(
-      `[HTTP] /download ${destroyed ? "aborted" : "done"} — completed: ${completed} (${largeFiles.length} large), failed: ${failed}`,
+      `[HTTP] /download ${destroyed ? "aborted" : "done"} — completed: ${completed}, failed: ${failed}`,
     );
     if (!destroyed) zipStream.end();
     return;
