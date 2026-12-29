@@ -15,7 +15,9 @@ kill_timeout = '5m'
 [http_service]
   internal_port = 3001
   force_https = true
-  auto_stop_machines = 'off'
+  # 1 máquina activa + 1 de respaldo en pausa: Fly prende la de respaldo si
+  # hay carga y la vuelve a pausar cuando queda sin tráfico.
+  auto_stop_machines = 'stop'
   auto_start_machines = true
   min_machines_running = 1
   processes = ['app']
@@ -30,6 +32,12 @@ kill_timeout = '5m'
 [[services]]
   protocol = 'tcp'
   internal_port = 11112
+  # Igual que http_service: Fly recomienda la misma configuración en todos
+  # los servicios de la máquina.
+  auto_stop_machines = 'stop'
+  auto_start_machines = true
+  min_machines_running = 1
+  processes = ['app']
 
   [[services.ports]]
     port = 104
